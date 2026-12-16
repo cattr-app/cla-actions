@@ -8,6 +8,8 @@ export interface Config {
     sourceToken: string;
     registryRepository: string;
     claPath: string;
+    base: string;
+    head: string;
     exemptLogins: Set<string>;
     exemptCoauthorEmails: Set<string>;
 }
@@ -33,6 +35,8 @@ export function loadConfig(): Config {
             "cattr-app/cla-registry",
         ),
         claPath: getInput("cla-path", false, "CLA.md"),
+        base: getInput("base"),
+        head: getInput("head"),
         exemptLogins: new Set(exempt),
         exemptCoauthorEmails: new Set(
             (process.env.CLA_EXEMPT_COAUTHOR_EMAILS ?? "")

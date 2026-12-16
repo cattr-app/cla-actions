@@ -37,8 +37,9 @@ The action entry point is `src/index.ts`. Operations are separated into:
 - `src/operations/sign.ts`
 - `src/operations/claim.ts`
 - `src/operations/sync.ts`
+- `src/operations/verify.ts`
 
-Shared responsibilities are kept in `src/github.ts`, `src/contributors.ts`, `src/registry.ts`, `src/cla.ts`, and `src/types.ts`.
+Shared responsibilities are kept in `src/github.ts`, `src/contributors.ts`, `src/range.ts`, `src/registry.ts`, `src/cla.ts`, and `src/types.ts`.
 
 Keep operation files orchestration-oriented. Put reusable GitHub/registry/contributor logic in the shared modules instead of duplicating it.
 

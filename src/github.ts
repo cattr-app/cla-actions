@@ -137,6 +137,56 @@ export class GitHubClient {
         };
     }
 
+    /**
+     * Lists the commits that `head` has and `base` does not, following pagination.
+     * A range that cannot be listed completely is an error, never a shorter list.
+     */
+    public async compareCommits(
+        repository: string,
+        base: string,
+        head: string,
+    ): Promise<Array<{ sha: string; parentCount: number }>> {
+        const perPage = 100;
+        const commits: Array<{ sha: string; parentCount: number }> = [];
+        let total = 0;
+
+        for (let page = 1; ; page += 1) {
+            const result = await this.request(
+                "GET",
+                `/repos/${repository}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}?per_page=${perPage}&page=${page}`,
+            );
+
+            if (result?.status === "behind") {
+                throw new Error(`${head} is behind ${base}; the release range is not valid`);
+            }
+
+            total = Number(result?.total_commits);
+
+            if (!Number.isSafeInteger(total) || !Array.isArray(result?.commits)) {
+                throw new Error(`Unexpected compare response for ${base}...${head}`);
+            }
+
+            for (const commit of result.commits) {
+                commits.push({
+                    sha: String(commit.sha),
+                    parentCount: Array.isArray(commit.parents) ? commit.parents.length : 0,
+                });
+            }
+
+            if (result.commits.length < perPage || commits.length >= total) {
+                break;
+            }
+        }
+
+        if (commits.length !== total) {
+            throw new Error(
+                `Listed ${commits.length} of ${total} commits for ${base}...${head}`,
+            );
+        }
+
+        return commits;
+    }
+
     public async getUserId(login: string): Promise<number> {
         const user = await this.request("GET", `/users/${encodeURIComponent(login)}`);
         const id = Number(user.id);
@@ -178,11 +228,14 @@ export class GitHubClient {
     public async getDirectory(
         repository: string,
         path: string,
+        ref?: string,
     ): Promise<Array<{ name: string; path: string; type: string }> | null> {
+        const query = ref ? `?ref=${encodeURIComponent(ref)}` : "";
+
         try {
             const value = await this.request(
                 "GET",
-                `/repos/${repository}/contents/${encodeContentPath(path)}`,
+                `/repos/${repository}/contents/${encodeContentPath(path)}${query}`,
             );
 
             if (!Array.isArray(value)) {
