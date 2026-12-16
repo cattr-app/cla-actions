@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { parseAcceptanceTrailer, sha256 } from "../src/cla";
+import { classifyActors } from "../src/contributors";
 import { GitHubClient, GitHubHttpError } from "../src/github";
 import { evaluateRange } from "../src/operations/verify";
 import { findTrailerAcceptance, RangeCommit } from "../src/range";
@@ -113,7 +114,6 @@ function makeGithub(options: {
     archivedCla?: string | null;
     /** The registry answers this many reads, then reports every path as missing. */
     registryReadsBeforeLoss?: number;
-    userLookupError?: Error;
 }) {
     const files: Record<string, string> = {};
 
@@ -180,10 +180,6 @@ function makeGithub(options: {
             }));
         },
         async getUserId(login: string) {
-            if (options.userLookupError) {
-                throw options.userLookupError;
-            }
-
             const author = options.commits
                 .flatMap(commit => commit.authors)
                 .find(candidate => candidate.login === login);
@@ -462,22 +458,47 @@ test("a missing or different archived CLA snapshot fails the range", async () =>
     }
 });
 
-test("a failed user lookup raises, while an unknown account stays unresolved", async () => {
-    const commits = [commit()];
-
-    await assert.rejects(
-        evaluateRange(
-            client({ commits, userLookupError: new GitHubHttpError(503, "unavailable") }),
-            INPUT,
-        ),
-        /503/,
-    );
-
-    const unknown = await evaluateRange(
-        client({ commits, userLookupError: new GitHubHttpError(404, "not found") }),
+test("contributors are identified by the account ID of the commit, not by a later login lookup", async () => {
+    // the login now resolves to another account (id 999) that has an acceptance of its own
+    const result = await evaluateRange(
+        client({
+            commits: [commit()],
+            registry: { [`acceptances/999/${REPOSITORY_ID}/1.json`]: {
+                github_user_id: 999,
+                repository_id: REPOSITORY_ID,
+                version: 1,
+                sha256: DIGEST,
+                accepted_at: "2026-01-01T00:00:00Z",
+            } },
+        }),
         INPUT,
     );
 
-    assert.equal(unknown.ok, false);
-    assert.match(unknown.problems[0], /not linked to a GitHub account/);
+    assert.equal(result.ok, false);
+    assert.match(result.problems[0], /has not accepted/);
+});
+
+test("without a captured account ID a failed lookup raises, while an unknown account stays unresolved", async () => {
+    const actors = [{ commit: "a".repeat(40), name: "A", email: "a@example.com", login: "a", isCoauthor: false }];
+    const failing = (error: Error) => ({
+        async getUserId() {
+            throw error;
+        },
+    }) as unknown as GitHubClient;
+
+    await assert.rejects(
+        classifyActors(failing(new GitHubHttpError(503, "unavailable")), actors, new Set(), new Set(), true),
+        /503/,
+    );
+
+    const unknown = await classifyActors(
+        failing(new GitHubHttpError(404, "not found")),
+        actors,
+        new Set(),
+        new Set(),
+        true,
+    );
+
+    assert.equal(unknown.contributors.length, 0);
+    assert.equal(unknown.unresolved.length, 1);
 });

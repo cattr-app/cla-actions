@@ -15,6 +15,12 @@ export interface Actor {
     name: string;
     email: string;
     login: string | null;
+    /**
+     * The numeric account ID GitHub reported together with the commit, when the caller has it. It is the
+     * identity that was observed, so it is used as is and the login is never looked up again: a login can
+     * change hands between two responses.
+     */
+    userId?: number | null;
     isCoauthor: boolean;
 }
 
@@ -275,6 +281,7 @@ export async function classifyActors(
 
     const resolvedLogins = [...new Set(
         actors
+            .filter(actor => actor.userId == null)
             .filter(actor => !(
                 actor.isCoauthor &&
                 exemptCoauthorEmails.has(actor.email.trim().toLowerCase())
@@ -321,8 +328,9 @@ export async function classifyActors(
             continue;
         }
 
-        if (actor.login && userIds.has(actor.login)) {
-            const id = userIds.get(actor.login)!;
+        const id = actor.login ? (actor.userId ?? userIds.get(actor.login)) : undefined;
+
+        if (actor.login && id !== undefined) {
 
             mergeContributor(contributorMap, {
                 githubUserId: id,

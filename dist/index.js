@@ -590,7 +590,7 @@ async function classifyActors(github, actors, exemptLogins, exemptCoauthorEmails
   const unresolvedMap = /* @__PURE__ */ new Map();
   const exemptMap = /* @__PURE__ */ new Map();
   const resolvedLogins = [...new Set(
-    actors.filter((actor) => !(actor.isCoauthor && exemptCoauthorEmails.has(actor.email.trim().toLowerCase()))).map((actor) => actor.login).filter((login) => login !== null)
+    actors.filter((actor) => actor.userId == null).filter((actor) => !(actor.isCoauthor && exemptCoauthorEmails.has(actor.email.trim().toLowerCase()))).map((actor) => actor.login).filter((login) => login !== null)
   )];
   const userIds = /* @__PURE__ */ new Map();
   for (const login of resolvedLogins) {
@@ -618,8 +618,8 @@ async function classifyActors(github, actors, exemptLogins, exemptCoauthorEmails
       exemptMap.set(actor.login, current);
       continue;
     }
-    if (actor.login && userIds.has(actor.login)) {
-      const id = userIds.get(actor.login);
+    const id = actor.login ? actor.userId ?? userIds.get(actor.login) : void 0;
+    if (actor.login && id !== void 0) {
       mergeContributor(contributorMap, {
         githubUserId: id,
         githubLogin: actor.login,
@@ -1732,6 +1732,7 @@ async function fetchRangeCommits(github, repository2, base, head) {
         name: String(node?.name ?? ""),
         email: String(node?.email ?? ""),
         login: node?.user?.login ? String(node.user.login) : null,
+        userId: node?.user?.databaseId ?? null,
         isCoauthor: index > 0
       })),
       primaryAuthorId: object.authors.nodes[0]?.user?.databaseId ?? null,

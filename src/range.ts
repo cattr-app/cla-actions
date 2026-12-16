@@ -131,6 +131,7 @@ export async function fetchRangeCommits(
                 name: String(node?.name ?? ""),
                 email: String(node?.email ?? ""),
                 login: node?.user?.login ? String(node.user.login) : null,
+                userId: node?.user?.databaseId ?? null,
                 isCoauthor: index > 0,
             })),
             primaryAuthorId: object.authors.nodes[0]?.user?.databaseId ?? null,
