@@ -3,7 +3,7 @@ description: Cattr Contributor License Agreement automation
 
 inputs:
   operation:
-    description: Operation to perform (check, sign, claim, or sync)
+    description: Operation to perform (check, sign, claim, sync, or verify)
     required: true
 
   bot-token:
@@ -31,6 +31,14 @@ inputs:
     description: Path to the CLA in the source repository
     required: false
     default: CLA.md
+
+  base:
+    description: Exclusive start of the commit range to verify (operation verify)
+    required: false
+
+  head:
+    description: Inclusive end of the commit range to verify (operation verify)
+    required: false
 
 runs:
   using: node20

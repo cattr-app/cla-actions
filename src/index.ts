@@ -4,6 +4,7 @@ import { runCheck } from "./operations/check";
 import { runSign } from "./operations/sign";
 import { runClaim } from "./operations/claim";
 import { runSync } from "./operations/sync";
+import { runVerify } from "./operations/verify";
 
 async function main(): Promise<void> {
     const config = loadConfig();
@@ -23,6 +24,10 @@ async function main(): Promise<void> {
 
         case "sync":
             await runSync(config);
+            return;
+
+        case "verify":
+            await runVerify(config);
             return;
 
         default:

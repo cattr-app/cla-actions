@@ -1,0 +1,49 @@
+name: CLA Verify
+
+# Release gate: every human contributor of the commits in base..head must have accepted the CLA in effect
+# at head, in the registry or with a signed acceptance trailer. Read-only.
+
+on:
+  workflow_call:
+    inputs:
+      base:
+        description: Exclusive start of the range, for example the previous release tag
+        required: true
+        type: string
+      head:
+        description: Inclusive end of the range, normally the commit being released
+        required: true
+        type: string
+    secrets:
+      CATTR_CLA_BOT_PRIVATE_KEY:
+        required: true
+
+permissions: {}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Create Cattr CLA Bot token
+        id: bot
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.CATTR_CLA_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.CATTR_CLA_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            ${{ github.event.repository.name }}
+            cla-registry
+          permission-contents: read
+
+      - name: Verify CLA acceptance
+        uses: cattr-app/cla-actions@v1
+        env:
+          CLA_EXEMPT_LOGINS: ${{ vars.CLA_EXEMPT_LOGINS }}
+          CLA_EXEMPT_COAUTHOR_EMAILS: ${{ vars.CLA_EXEMPT_COAUTHOR_EMAILS }}
+        with:
+          operation: verify
+          bot-token: ${{ steps.bot.outputs.token }}
+          base: ${{ inputs.base }}
+          head: ${{ inputs.head }}

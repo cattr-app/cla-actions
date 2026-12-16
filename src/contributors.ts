@@ -10,7 +10,7 @@ import {
 } from "./types";
 import { claimDir, readJson, validateClaim } from "./registry";
 
-interface Actor {
+export interface Actor {
     commit: string;
     name: string;
     email: string;
@@ -255,6 +255,19 @@ export async function collectPrContributors(
         throw new Error(`No contributors could be discovered for PR #${prNumber}`);
     }
 
+    return classifyActors(github, actors, exemptLogins, exemptCoauthorEmails);
+}
+
+/**
+ * Turns discovered commit actors into resolved, unresolved and exempt contributors. Shared by every
+ * operation so that all of them apply the same identity model.
+ */
+export async function classifyActors(
+    github: GitHubClient,
+    actors: Actor[],
+    exemptLogins: Set<string>,
+    exemptCoauthorEmails: Set<string>,
+): Promise<RawContributorSet> {
     const contributorMap = new Map<number, ResolvedContributor>();
     const unresolvedMap = new Map<string, UnresolvedIdentity>();
     const exemptMap = new Map<string, ExemptContributor>();

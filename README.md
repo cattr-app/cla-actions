@@ -46,16 +46,19 @@ Two GitHub Apps intentionally separate permissions:
 │       ├── sign.yml
 │       ├── claim.yml
 │       ├── sync.yml
+│       ├── verify.yml
 │       └── ci.yml
 ├── src/
 │   ├── operations/
 │   │   ├── check.ts
 │   │   ├── sign.ts
 │   │   ├── claim.ts
-│   │   └── sync.ts
+│   │   ├── sync.ts
+│   │   └── verify.ts
 │   ├── cla.ts
 │   ├── config.ts
 │   ├── contributors.ts
+│   ├── range.ts
 │   ├── github.ts
 │   ├── registry.ts
 │   ├── runtime.ts
@@ -118,6 +121,46 @@ The registry does not persist the unresolved Git email. The claim key is a SHA-2
 If multiple GitHub users claim the same unresolved identity, the check fails for maintainer review. The automation never chooses between competing claims.
 
 Prefer fixing commit authorship and pushing rewritten commits when practical. Do not claim third-party commits.
+
+## Release gate and the acceptance trailer
+
+The `check` operation judges a pull request. Commits can also reach a protected branch without one, for example a fix developed in a temporary private fork of a security advisory. The `verify` operation closes that gap: it reads the commits of a range and requires every human contributor of those commits to have accepted the CLA in effect at the end of the range. It is meant to run before a release is built.
+
+A contributor passes in either of two ways:
+
+1. a valid acceptance in the registry, as recorded by `/cla-sign`;
+2. a commit in the range that carries the acceptance trailer and was made by that contributor.
+
+The trailer is a single line in the final paragraph of the commit message:
+
+```text
+Cattr-CLA: 1 sha256:<digest of CLA.md>
+```
+
+The version and the digest must be those of the CLA in effect at the end of the range (the digest is the SHA-256 shown in the CLA check comment).
+
+A trailer is only the contributor's own statement when the commit proves it. It counts when all of these hold:
+
+- the contributor is the **primary author** of the commit;
+- GitHub reports the signature as valid;
+- the **signer is that same account**, and the commit was not signed by GitHub itself (a web merge).
+
+A commit that was rebased, amended or applied by someone else is signed by that person, so its trailer is ignored. A co-author cannot accept through a commit they did not author and sign; they accept with `/cla-sign` or by their own signed commit. A malformed, repeated or mismatching trailer is never an acceptance.
+
+Merge commits are not judged, the commits they bring in are. Unresolved identities and conflicting claims fail the range, and so does any registry or API error.
+
+`verify` only reads: it does not change the registry layout or write acceptance records, and the trailer is not copied into the registry. Call it from a release workflow:
+
+```yaml
+jobs:
+  cla:
+    uses: cattr-app/cla-actions/.github/workflows/verify.yml@v1
+    with:
+      base: ${{ needs.previous.outputs.tag }}
+      head: ${{ github.sha }}
+    secrets:
+      CATTR_CLA_BOT_PRIVATE_KEY: ${{ secrets.CATTR_CLA_BOT_PRIVATE_KEY }}
+```
 
 ## Effective CLA
 
