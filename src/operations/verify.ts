@@ -6,7 +6,9 @@ import { fetchRangeCommits, findTrailerAcceptance } from "../range";
 import {
     acceptancePath,
     agreementDir,
+    isRecordObject,
     readJson,
+    readRecord,
     validateAcceptance,
     validateAgreement,
 } from "../registry";
@@ -26,6 +28,8 @@ export interface VerifyInput {
 export interface VerifyResult {
     ok: boolean;
     version: number | null;
+    /** The immutable endpoints and registry revision every read of the run was bound to. */
+    revision: { base: string; head: string; registry: string };
     accepted: Array<{ login: string; via: "registry" | "trailer"; commit?: string }>;
     problems: string[];
 }
@@ -34,8 +38,10 @@ export interface VerifyResult {
  * Checks that every human contributor of the commits in `base..head` has accepted the CLA in effect
  * at `head`: through a registry acceptance, or through the acceptance trailer of a commit they signed.
  *
- * It only reads. Any lookup failure raises, and anything that cannot be confirmed is a problem, so a
- * contributor is never passed by default.
+ * It only reads, and every read is bound to one revision: `base` and `head` are resolved to commits once,
+ * and the registry is read at one commit, so the CLA, the commit list, the claims and the acceptances all
+ * describe the same state. Any lookup failure raises, and anything that cannot be confirmed is a problem,
+ * so a contributor is never passed by default.
  */
 export async function evaluateRange(
     github: GitHubClient,
@@ -44,44 +50,67 @@ export async function evaluateRange(
     const problems: string[] = [];
     const accepted: VerifyResult["accepted"] = [];
     const source = await github.getRepository(input.repository);
+    const registry = await github.getRepository(input.registryRepository);
+
+    const base = (await github.getCommit(input.repository, input.base)).sha;
+    const head = (await github.getCommit(input.repository, input.head)).sha;
+    const registryRef = (await github.getCommit(input.registryRepository, registry.defaultBranch)).sha;
+    const revision = { base, head, registry: registryRef };
+
+    const fail = (version: number | null, problem: string): VerifyResult => ({
+        ok: false,
+        version,
+        revision,
+        accepted,
+        problems: [problem],
+    });
 
     // `head` is a commit that is already part of the protected history, so its CLA is trusted.
-    const cla = await github.getFile(input.repository, input.claPath, input.head);
+    const cla = await github.getFile(input.repository, input.claPath, head);
 
     if (cla === null) {
-        return {
-            ok: false,
-            version: null,
-            accepted,
-            problems: [`${input.claPath} does not exist at ${shortSha(input.head)}`],
-        };
+        return fail(null, `${input.claPath} does not exist at ${shortSha(head)}`);
     }
 
     const version = parseClaVersion(cla);
     const digest = sha256(cla);
+    const snapshotDirectory = agreementDir(source.id, version);
     const metadata = await readJson<AgreementMetadata>(
         github,
         input.registryRepository,
-        `${agreementDir(source.id, version)}/metadata.json`,
+        `${snapshotDirectory}/metadata.json`,
+        registryRef,
+    );
+    const snapshot = await github.getFile(
+        input.registryRepository,
+        `${snapshotDirectory}/CLA.md`,
+        registryRef,
     );
 
-    if (!metadata || !validateAgreement(metadata, source.id, version, digest)) {
-        return {
-            ok: false,
-            version,
-            accepted,
-            problems: [`CLA version ${version} does not match its registered snapshot`],
-        };
+    if (
+        !isRecordObject(metadata) ||
+        !validateAgreement(metadata as unknown as AgreementMetadata, source.id, version, digest) ||
+        snapshot === null ||
+        sha256(snapshot) !== digest
+    ) {
+        return fail(version, `CLA version ${version} does not match its registered snapshot`);
     }
 
-    const commits = await fetchRangeCommits(github, input.repository, input.base, input.head);
+    const commits = await fetchRangeCommits(github, input.repository, base, head);
     const raw = await classifyActors(
         github,
         commits.flatMap(commit => commit.actors),
         input.exemptLogins,
         input.exemptCoauthorEmails,
+        true,
     );
-    const contributors = await applyClaims(github, input.registryRepository, source.id, raw);
+    const contributors = await applyClaims(
+        github,
+        input.registryRepository,
+        source.id,
+        raw,
+        registryRef,
+    );
 
     for (const identity of contributors.unresolved) {
         problems.push(
@@ -96,14 +125,24 @@ export async function evaluateRange(
     }
 
     for (const contributor of contributors.contributors) {
-        const record = await readJson<AcceptanceRecord>(
+        const stored = await readRecord(
             github,
             input.registryRepository,
             acceptancePath(contributor.githubUserId, source.id, version),
+            registryRef,
         );
 
-        if (record) {
-            if (validateAcceptance(record, contributor.githubUserId, source.id, version, digest)) {
+        if (stored.found) {
+            if (
+                isRecordObject(stored.value) &&
+                validateAcceptance(
+                    stored.value as unknown as AcceptanceRecord,
+                    contributor.githubUserId,
+                    source.id,
+                    version,
+                    digest,
+                )
+            ) {
                 accepted.push({ login: contributor.githubLogin, via: "registry" });
             } else {
                 problems.push(
@@ -112,6 +151,14 @@ export async function evaluateRange(
             }
 
             continue;
+        }
+
+        // A missing file is only evidence of absence while the registry is still readable: a control read of
+        // the snapshot at the same revision must succeed, otherwise the 404 may be a lost access, not a gap.
+        if (await github.getFile(input.registryRepository, `${snapshotDirectory}/CLA.md`, registryRef) === null) {
+            throw new Error(
+                `The registry stopped answering at ${shortSha(registryRef)}; absence of an acceptance cannot be confirmed`,
+            );
         }
 
         const commit = findTrailerAcceptance(commits, contributor.githubUserId, version, digest);
@@ -127,7 +174,7 @@ export async function evaluateRange(
         );
     }
 
-    return { ok: problems.length === 0, version, accepted, problems };
+    return { ok: problems.length === 0, version, revision, accepted, problems };
 }
 
 export async function runVerify(config: Config): Promise<void> {
@@ -148,6 +195,11 @@ export async function runVerify(config: Config): Promise<void> {
         exemptLogins: config.exemptLogins,
         exemptCoauthorEmails: config.exemptCoauthorEmails,
     });
+
+    info(
+        `Verified ${shortSha(result.revision.base)}..${shortSha(result.revision.head)} ` +
+        `against registry revision ${shortSha(result.revision.registry)}.`,
+    );
 
     for (const entry of result.accepted) {
         info(

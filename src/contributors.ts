@@ -1,5 +1,5 @@
 import { identityKey } from "./cla";
-import { GitHubClient } from "./github";
+import { GitHubClient, GitHubHttpError } from "./github";
 import {
     ClaimRecord,
     ContributorSet,
@@ -267,6 +267,7 @@ export async function classifyActors(
     actors: Actor[],
     exemptLogins: Set<string>,
     exemptCoauthorEmails: Set<string>,
+    strict = false,
 ): Promise<RawContributorSet> {
     const contributorMap = new Map<number, ResolvedContributor>();
     const unresolvedMap = new Map<string, UnresolvedIdentity>();
@@ -291,9 +292,13 @@ export async function classifyActors(
 
         try {
             userIds.set(login, await github.getUserId(login));
-        } catch {
-            // Treat a login that cannot be resolved to a numeric GitHub ID as
-            // unresolved instead of silently excluding it.
+        } catch (error) {
+            // A login that GitHub does not know any more is unresolved, never silently excluded. In strict mode
+            // any other failure (an outage, a rate limit) is raised, because it says nothing about the account
+            // and must not be recoverable through a claim.
+            if (strict && !(error instanceof GitHubHttpError && error.status === 404)) {
+                throw error;
+            }
         }
     }
 
@@ -351,6 +356,7 @@ export async function applyClaims(
     registryRepository: string,
     repositoryId: number,
     raw: RawContributorSet,
+    registryRef?: string,
 ): Promise<ContributorSet> {
     const contributorMap = new Map<number, ResolvedContributor>();
 
@@ -363,7 +369,7 @@ export async function applyClaims(
 
     for (const actor of raw.unresolved) {
         const directory = claimDir(repositoryId, actor.commit, actor.identityKey);
-        const entries = await github.getDirectory(registryRepository, directory);
+        const entries = await github.getDirectory(registryRepository, directory, registryRef);
 
         if (entries === null) {
             unresolved.push(actor);
@@ -392,6 +398,7 @@ export async function applyClaims(
             github,
             registryRepository,
             files[0].path,
+            registryRef,
         );
 
         if (

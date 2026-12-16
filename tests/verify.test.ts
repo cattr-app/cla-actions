@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { parseAcceptanceTrailer, sha256 } from "../src/cla";
-import { GitHubClient } from "../src/github";
+import { GitHubClient, GitHubHttpError } from "../src/github";
 import { evaluateRange } from "../src/operations/verify";
 import { findTrailerAcceptance, RangeCommit } from "../src/range";
 
@@ -98,16 +98,31 @@ function acceptance(userId: number, overrides: Record<string, unknown> = {}) {
     };
 }
 
+interface Calls {
+    claRefs: Array<string | undefined>;
+    compare: Array<[string, string]>;
+    registryRefs: Array<string | undefined>;
+}
+
 function makeGithub(options: {
     commits: FakeCommit[];
     registry?: Record<string, unknown>;
+    rawRegistry?: Record<string, string>;
     cla?: string | null;
     snapshot?: Record<string, unknown> | null;
+    archivedCla?: string | null;
+    /** The registry answers this many reads, then reports every path as missing. */
+    registryReadsBeforeLoss?: number;
+    userLookupError?: Error;
 }) {
     const files: Record<string, string> = {};
 
     for (const [path, value] of Object.entries(options.registry ?? {})) {
         files[path] = JSON.stringify(value);
+    }
+
+    for (const [path, value] of Object.entries(options.rawRegistry ?? {})) {
+        files[path] = value;
     }
 
     const snapshot = options.snapshot === undefined
@@ -118,28 +133,57 @@ function makeGithub(options: {
         files[`agreements/${REPOSITORY_ID}/1/metadata.json`] = JSON.stringify(snapshot);
     }
 
+    const archived = options.archivedCla === undefined ? CLA : options.archivedCla;
+
+    if (archived !== null) {
+        files[`agreements/${REPOSITORY_ID}/1/CLA.md`] = archived;
+    }
+
+    const calls: Calls = { claRefs: [], compare: [], registryRefs: [] };
+    let registryReads = 0;
     const cla = options.cla === undefined ? CLA : options.cla;
     const github = {
         async getRepository() {
             return { id: REPOSITORY_ID, defaultBranch: "main" };
         },
-        async getFile(repository: string, path: string) {
+        async getCommit(_repository: string, ref: string) {
+            return { sha: `sha-of-${ref}`, committedAt: "2026-01-01T00:00:00Z" };
+        },
+        async getFile(repository: string, path: string, ref?: string) {
             if (repository === "cattr-app/server-application") {
+                calls.claRefs.push(ref);
                 return path === "CLA.md" ? cla : null;
+            }
+
+            calls.registryRefs.push(ref);
+            registryReads += 1;
+
+            if (
+                options.registryReadsBeforeLoss !== undefined &&
+                registryReads > options.registryReadsBeforeLoss
+            ) {
+                return null;
             }
 
             return files[path] ?? null;
         },
-        async getDirectory() {
+        async getDirectory(_repository: string, _path: string, ref?: string) {
+            calls.registryRefs.push(ref);
             return null;
         },
-        async compareCommits() {
+        async compareCommits(_repository: string, base: string, head: string) {
+            calls.compare.push([base, head]);
+
             return options.commits.map(commit => ({
                 sha: commit.oid,
                 parentCount: commit.parents ?? 1,
             }));
         },
         async getUserId(login: string) {
+            if (options.userLookupError) {
+                throw options.userLookupError;
+            }
+
             const author = options.commits
                 .flatMap(commit => commit.authors)
                 .find(candidate => candidate.login === login);
@@ -179,8 +223,10 @@ function makeGithub(options: {
         },
     };
 
-    return github as unknown as GitHubClient;
+    return { github: github as unknown as GitHubClient, calls };
 }
+
+const client = (options: Parameters<typeof makeGithub>[0]) => makeGithub(options).github;
 
 const INPUT = {
     repository: "cattr-app/server-application",
@@ -207,7 +253,7 @@ function commit(overrides: Partial<FakeCommit> = {}): FakeCommit {
 
 test("a contributor with a registry acceptance passes", async () => {
     const result = await evaluateRange(
-        makeGithub({
+        client({
             commits: [commit()],
             registry: { [`acceptances/10/${REPOSITORY_ID}/1.json`]: acceptance(10) },
         }),
@@ -220,7 +266,7 @@ test("a contributor with a registry acceptance passes", async () => {
 
 test("a contributor with a signed acceptance trailer passes", async () => {
     const result = await evaluateRange(
-        makeGithub({
+        client({
             commits: [commit({ message: message(trailer()), signature: VALID_SIGNATURE })],
         }),
         INPUT,
@@ -231,7 +277,7 @@ test("a contributor with a signed acceptance trailer passes", async () => {
 });
 
 test("a contributor without any acceptance fails", async () => {
-    const result = await evaluateRange(makeGithub({ commits: [commit()] }), INPUT);
+    const result = await evaluateRange(client({ commits: [commit()] }), INPUT);
 
     assert.equal(result.ok, false);
     assert.equal(result.problems.length, 1);
@@ -240,7 +286,7 @@ test("a contributor without any acceptance fails", async () => {
 
 test("a trailer on a commit signed by someone else does not count", async () => {
     const result = await evaluateRange(
-        makeGithub({
+        client({
             commits: [commit({
                 message: message(trailer()),
                 signature: { ...VALID_SIGNATURE, signerId: 11 },
@@ -254,7 +300,7 @@ test("a trailer on a commit signed by someone else does not count", async () => 
 
 test("an unverified signature does not count", async () => {
     const result = await evaluateRange(
-        makeGithub({
+        client({
             commits: [commit({
                 message: message(trailer()),
                 signature: { ...VALID_SIGNATURE, isValid: false, state: "UNKNOWN_KEY" },
@@ -268,7 +314,7 @@ test("an unverified signature does not count", async () => {
 
 test("an inconsistent registry acceptance fails even with a trailer", async () => {
     const result = await evaluateRange(
-        makeGithub({
+        client({
             commits: [commit({ message: message(trailer()), signature: VALID_SIGNATURE })],
             registry: {
                 [`acceptances/10/${REPOSITORY_ID}/1.json`]: acceptance(10, { cla_sha256: "0".repeat(64) }),
@@ -283,7 +329,7 @@ test("an inconsistent registry acceptance fails even with a trailer", async () =
 
 test("merge commits are not judged", async () => {
     const result = await evaluateRange(
-        makeGithub({
+        client({
             commits: [commit({
                 oid: "b".repeat(40),
                 authors: [{ name: "Maintainer", email: "m@example.com", login: "maintainer", id: 20 }],
@@ -299,7 +345,7 @@ test("merge commits are not judged", async () => {
 
 test("an author without a GitHub account fails", async () => {
     const result = await evaluateRange(
-        makeGithub({
+        client({
             commits: [commit({
                 authors: [{ name: "Ghost", email: "ghost@example.com", login: null, id: null }],
             })],
@@ -313,7 +359,7 @@ test("an author without a GitHub account fails", async () => {
 
 test("every contributor of the range must have accepted", async () => {
     const result = await evaluateRange(
-        makeGithub({
+        client({
             commits: [
                 commit({ message: message(trailer()), signature: VALID_SIGNATURE }),
                 commit({
@@ -331,15 +377,107 @@ test("every contributor of the range must have accepted", async () => {
 });
 
 test("a missing CLA or a mismatching registry snapshot fails the range", async () => {
-    const missing = await evaluateRange(makeGithub({ commits: [commit()], cla: null }), INPUT);
+    const missing = await evaluateRange(client({ commits: [commit()], cla: null }), INPUT);
     const mismatch = await evaluateRange(
-        makeGithub({ commits: [commit()], snapshot: { repository_id: REPOSITORY_ID, version: 1, sha256: "0".repeat(64) } }),
+        client({ commits: [commit()], snapshot: { repository_id: REPOSITORY_ID, version: 1, sha256: "0".repeat(64) } }),
         INPUT,
     );
-    const unregistered = await evaluateRange(makeGithub({ commits: [commit()], snapshot: null }), INPUT);
+    const unregistered = await evaluateRange(client({ commits: [commit()], snapshot: null }), INPUT);
 
     for (const result of [missing, mismatch, unregistered]) {
         assert.equal(result.ok, false);
         assert.equal(result.problems.length, 1);
     }
+});
+
+test("the range, the CLA and the registry are bound to resolved commits", async () => {
+    const { github, calls } = makeGithub({
+        commits: [commit({ message: message(trailer()), signature: VALID_SIGNATURE })],
+    });
+
+    const result = await evaluateRange(github, INPUT);
+
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.revision, {
+        base: "sha-of-v4.4.0",
+        head: `sha-of-${INPUT.head}`,
+        registry: "sha-of-main",
+    });
+    assert.deepEqual(calls.compare, [["sha-of-v4.4.0", `sha-of-${INPUT.head}`]]);
+    assert.deepEqual([...new Set(calls.claRefs)], [`sha-of-${INPUT.head}`]);
+    assert.deepEqual([...new Set(calls.registryRefs)], ["sha-of-main"]);
+});
+
+test("a present acceptance file with an invalid JSON value is inconsistent, even with a trailer", async () => {
+    for (const raw of ["false", "0", "\"\"", "null", "[]", "42"]) {
+        const result = await evaluateRange(
+            client({
+                commits: [commit({ message: message(trailer()), signature: VALID_SIGNATURE })],
+                rawRegistry: { [`acceptances/10/${REPOSITORY_ID}/1.json`]: raw },
+            }),
+            INPUT,
+        );
+
+        assert.equal(result.ok, false, raw);
+        assert.match(result.problems[0], /inconsistent/, raw);
+    }
+});
+
+test("an unparsable acceptance file raises instead of passing", async () => {
+    await assert.rejects(
+        evaluateRange(
+            client({
+                commits: [commit({ message: message(trailer()), signature: VALID_SIGNATURE })],
+                rawRegistry: { [`acceptances/10/${REPOSITORY_ID}/1.json`]: "{ not json" },
+            }),
+            INPUT,
+        ),
+    );
+});
+
+test("absence of an acceptance is not trusted when the registry stops answering", async () => {
+    await assert.rejects(
+        evaluateRange(
+            client({
+                commits: [commit({ message: message(trailer()), signature: VALID_SIGNATURE })],
+                // metadata and the archived CLA are read, then every read reports a missing file
+                registryReadsBeforeLoss: 2,
+            }),
+            INPUT,
+        ),
+        /absence of an acceptance cannot be confirmed/,
+    );
+});
+
+test("a missing or different archived CLA snapshot fails the range", async () => {
+    const missing = await evaluateRange(client({ commits: [commit()], archivedCla: null }), INPUT);
+    const different = await evaluateRange(
+        client({ commits: [commit()], archivedCla: `${CLA}\nAltered.\n` }),
+        INPUT,
+    );
+
+    for (const result of [missing, different]) {
+        assert.equal(result.ok, false);
+        assert.match(result.problems[0], /registered snapshot/);
+    }
+});
+
+test("a failed user lookup raises, while an unknown account stays unresolved", async () => {
+    const commits = [commit()];
+
+    await assert.rejects(
+        evaluateRange(
+            client({ commits, userLookupError: new GitHubHttpError(503, "unavailable") }),
+            INPUT,
+        ),
+        /503/,
+    );
+
+    const unknown = await evaluateRange(
+        client({ commits, userLookupError: new GitHubHttpError(404, "not found") }),
+        INPUT,
+    );
+
+    assert.equal(unknown.ok, false);
+    assert.match(unknown.problems[0], /not linked to a GitHub account/);
 });

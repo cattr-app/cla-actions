@@ -149,11 +149,23 @@ A commit that was rebased, amended or applied by someone else is signed by that 
 
 Merge commits are not judged, the commits they bring in are. Unresolved identities and conflicting claims fail the range, and so does any registry or API error.
 
-`verify` only reads: it does not change the registry layout or write acceptance records, and the trailer is not copied into the registry. Call it from a release workflow:
+Every read of a run is bound to one state. `base` and `head` may be tags or branches, but they are resolved to commits once, and the CLA at `head`, the commit list and the registry are all read at those commits and at one registry commit, which is printed in the log. A tag or branch that moves while the gate runs cannot change what was verified.
+
+The registry is also checked more strictly than the pull request check:
+
+- the archived `CLA.md` of the version must exist and match the digest, not only its metadata;
+- a registry record that exists but is not a valid acceptance (for example the JSON value `null` or `false`) is inconsistent and never falls back to a trailer;
+- a missing acceptance counts as absent only if a control read of the archived snapshot at the same registry commit still succeeds, so a lost registry access is an error and not a gap;
+- a failed account lookup is an error. Only an account that GitHub no longer knows stays unresolved.
+
+An unresolved author cannot be repaired by a trailer, and `/cla-claim` only works in an open pull request that contains the exact commit. If the gate fails for an unresolved identity of a commit that has already landed, correct the authorship in a new candidate commit and verify that one, or open a pull request that contains the commit and claim the identity there. The check is not waived.
+
+`verify` only reads: it does not change the registry layout or write acceptance records, and the trailer is not copied into the registry. Call it from a release workflow, where `previous` is a job that exports the previous release tag as its `tag` output:
 
 ```yaml
 jobs:
   cla:
+    needs: previous
     uses: cattr-app/cla-actions/.github/workflows/verify.yml@v1
     with:
       base: ${{ needs.previous.outputs.tag }}

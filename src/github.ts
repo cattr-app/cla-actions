@@ -228,11 +228,14 @@ export class GitHubClient {
     public async getDirectory(
         repository: string,
         path: string,
+        ref?: string,
     ): Promise<Array<{ name: string; path: string; type: string }> | null> {
+        const query = ref ? `?ref=${encodeURIComponent(ref)}` : "";
+
         try {
             const value = await this.request(
                 "GET",
-                `/repos/${repository}/contents/${encodeContentPath(path)}`,
+                `/repos/${repository}/contents/${encodeContentPath(path)}${query}`,
             );
 
             if (!Array.isArray(value)) {

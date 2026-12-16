@@ -281,11 +281,12 @@ var GitHubClient = class {
       throw error2;
     }
   }
-  async getDirectory(repository2, path) {
+  async getDirectory(repository2, path, ref) {
+    const query = ref ? `?ref=${encodeURIComponent(ref)}` : "";
     try {
       const value = await this.request(
         "GET",
-        `/repos/${repository2}/contents/${encodeContentPath(path)}`
+        `/repos/${repository2}/contents/${encodeContentPath(path)}${query}`
       );
       if (!Array.isArray(value)) {
         throw new Error(`Expected directory at ${repository2}:${path}`);
@@ -401,12 +402,22 @@ function claimDir(repositoryId, commitSha, identityKey2) {
 function claimPath(repositoryId, commitSha, identityKey2, userId) {
   return `${claimDir(repositoryId, commitSha, identityKey2)}/${userId}.json`;
 }
-async function readJson(github, repository2, path) {
-  const content = await github.getFile(repository2, path);
+async function readJson(github, repository2, path, ref) {
+  const content = await github.getFile(repository2, path, ref);
   if (content === null) {
     return null;
   }
   return JSON.parse(content);
+}
+async function readRecord(github, repository2, path, ref) {
+  const content = await github.getFile(repository2, path, ref);
+  if (content === null) {
+    return { found: false };
+  }
+  return { found: true, value: JSON.parse(content) };
+}
+function isRecordObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function validateAgreement(value, repositoryId, version, digest) {
   return value.repository_id === repositoryId && value.version === version && value.sha256 === digest;
@@ -574,7 +585,7 @@ async function collectPrContributors(github, repository2, prNumber, exemptLogins
   }
   return classifyActors(github, actors, exemptLogins, exemptCoauthorEmails);
 }
-async function classifyActors(github, actors, exemptLogins, exemptCoauthorEmails) {
+async function classifyActors(github, actors, exemptLogins, exemptCoauthorEmails, strict = false) {
   const contributorMap = /* @__PURE__ */ new Map();
   const unresolvedMap = /* @__PURE__ */ new Map();
   const exemptMap = /* @__PURE__ */ new Map();
@@ -588,7 +599,10 @@ async function classifyActors(github, actors, exemptLogins, exemptCoauthorEmails
     }
     try {
       userIds.set(login, await github.getUserId(login));
-    } catch {
+    } catch (error2) {
+      if (strict && !(error2 instanceof GitHubHttpError && error2.status === 404)) {
+        throw error2;
+      }
     }
   }
   for (const actor of actors) {
@@ -629,7 +643,7 @@ async function classifyActors(github, actors, exemptLogins, exemptCoauthorEmails
     exempt: [...exemptMap.values()]
   };
 }
-async function applyClaims(github, registryRepository, repositoryId, raw) {
+async function applyClaims(github, registryRepository, repositoryId, raw, registryRef) {
   const contributorMap = /* @__PURE__ */ new Map();
   for (const contributor of raw.contributors) {
     mergeContributor(contributorMap, contributor);
@@ -638,7 +652,7 @@ async function applyClaims(github, registryRepository, repositoryId, raw) {
   const claimConflicts = [];
   for (const actor of raw.unresolved) {
     const directory = claimDir(repositoryId, actor.commit, actor.identityKey);
-    const entries = await github.getDirectory(registryRepository, directory);
+    const entries = await github.getDirectory(registryRepository, directory, registryRef);
     if (entries === null) {
       unresolved.push(actor);
       continue;
@@ -661,7 +675,8 @@ async function applyClaims(github, registryRepository, repositoryId, raw) {
     const claim = await readJson(
       github,
       registryRepository,
-      files[0].path
+      files[0].path,
+      registryRef
     );
     if (!claim || !validateClaim(
       claim,
@@ -1748,38 +1763,54 @@ async function evaluateRange(github, input) {
   const problems = [];
   const accepted = [];
   const source = await github.getRepository(input.repository);
-  const cla = await github.getFile(input.repository, input.claPath, input.head);
+  const registry = await github.getRepository(input.registryRepository);
+  const base = (await github.getCommit(input.repository, input.base)).sha;
+  const head = (await github.getCommit(input.repository, input.head)).sha;
+  const registryRef = (await github.getCommit(input.registryRepository, registry.defaultBranch)).sha;
+  const revision = { base, head, registry: registryRef };
+  const fail = (version2, problem) => ({
+    ok: false,
+    version: version2,
+    revision,
+    accepted,
+    problems: [problem]
+  });
+  const cla = await github.getFile(input.repository, input.claPath, head);
   if (cla === null) {
-    return {
-      ok: false,
-      version: null,
-      accepted,
-      problems: [`${input.claPath} does not exist at ${shortSha(input.head)}`]
-    };
+    return fail(null, `${input.claPath} does not exist at ${shortSha(head)}`);
   }
   const version = parseClaVersion(cla);
   const digest = sha256(cla);
+  const snapshotDirectory = agreementDir(source.id, version);
   const metadata = await readJson(
     github,
     input.registryRepository,
-    `${agreementDir(source.id, version)}/metadata.json`
+    `${snapshotDirectory}/metadata.json`,
+    registryRef
   );
-  if (!metadata || !validateAgreement(metadata, source.id, version, digest)) {
-    return {
-      ok: false,
-      version,
-      accepted,
-      problems: [`CLA version ${version} does not match its registered snapshot`]
-    };
+  const snapshot = await github.getFile(
+    input.registryRepository,
+    `${snapshotDirectory}/CLA.md`,
+    registryRef
+  );
+  if (!isRecordObject(metadata) || !validateAgreement(metadata, source.id, version, digest) || snapshot === null || sha256(snapshot) !== digest) {
+    return fail(version, `CLA version ${version} does not match its registered snapshot`);
   }
-  const commits = await fetchRangeCommits(github, input.repository, input.base, input.head);
+  const commits = await fetchRangeCommits(github, input.repository, base, head);
   const raw = await classifyActors(
     github,
     commits.flatMap((commit) => commit.actors),
     input.exemptLogins,
-    input.exemptCoauthorEmails
+    input.exemptCoauthorEmails,
+    true
   );
-  const contributors = await applyClaims(github, input.registryRepository, source.id, raw);
+  const contributors = await applyClaims(
+    github,
+    input.registryRepository,
+    source.id,
+    raw,
+    registryRef
+  );
   for (const identity of contributors.unresolved) {
     problems.push(
       `${identity.name} in ${shortSha(identity.commit)} is not linked to a GitHub account`
@@ -1791,13 +1822,20 @@ async function evaluateRange(github, input) {
     );
   }
   for (const contributor of contributors.contributors) {
-    const record = await readJson(
+    const stored = await readRecord(
       github,
       input.registryRepository,
-      acceptancePath(contributor.githubUserId, source.id, version)
+      acceptancePath(contributor.githubUserId, source.id, version),
+      registryRef
     );
-    if (record) {
-      if (validateAcceptance(record, contributor.githubUserId, source.id, version, digest)) {
+    if (stored.found) {
+      if (isRecordObject(stored.value) && validateAcceptance(
+        stored.value,
+        contributor.githubUserId,
+        source.id,
+        version,
+        digest
+      )) {
         accepted.push({ login: contributor.githubLogin, via: "registry" });
       } else {
         problems.push(
@@ -1805,6 +1843,11 @@ async function evaluateRange(github, input) {
         );
       }
       continue;
+    }
+    if (await github.getFile(input.registryRepository, `${snapshotDirectory}/CLA.md`, registryRef) === null) {
+      throw new Error(
+        `The registry stopped answering at ${shortSha(registryRef)}; absence of an acceptance cannot be confirmed`
+      );
     }
     const commit = findTrailerAcceptance(commits, contributor.githubUserId, version, digest);
     if (commit) {
@@ -1815,7 +1858,7 @@ async function evaluateRange(github, input) {
       `@${contributor.githubLogin} has not accepted CLA version ${version} (commits: ${contributor.commits.map((sha) => shortSha(sha)).join(", ")})`
     );
   }
-  return { ok: problems.length === 0, version, accepted, problems };
+  return { ok: problems.length === 0, version, revision, accepted, problems };
 }
 async function runVerify(config) {
   if (!config.botToken) {
@@ -1833,6 +1876,9 @@ async function runVerify(config) {
     exemptLogins: config.exemptLogins,
     exemptCoauthorEmails: config.exemptCoauthorEmails
   });
+  info(
+    `Verified ${shortSha(result.revision.base)}..${shortSha(result.revision.head)} against registry revision ${shortSha(result.revision.registry)}.`
+  );
   for (const entry of result.accepted) {
     info(
       entry.via === "trailer" ? `@${entry.login}: accepted by trailer in ${shortSha(entry.commit ?? "")}` : `@${entry.login}: accepted in the registry`
