@@ -142,7 +142,7 @@ The version and the digest must be those of the CLA in effect at the end of the 
 A trailer is only the contributor's own statement when the commit proves it. It counts when all of these hold:
 
 - the contributor is the **primary author** of the commit;
-- GitHub reports the signature as valid;
+- the commit is signed and GitHub reports the signature as valid. Any signature type that GitHub verifies counts (GPG, SSH or S/MIME), because in each case GitHub checks that the key belongs to the signing account. An unsigned commit, or one whose signature is not verified (for example an unknown or expired key), never counts;
 - the **signer is that same account**, and the commit was not signed by GitHub itself (a web merge).
 
 A commit that was rebased, amended or applied by someone else is signed by that person, so its trailer is ignored. A co-author cannot accept through a commit they did not author and sign; they accept with `/cla-sign` or by their own signed commit. A malformed, repeated or mismatching trailer is never an acceptance.
