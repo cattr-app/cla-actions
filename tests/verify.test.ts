@@ -103,6 +103,7 @@ interface Calls {
     claRefs: Array<string | undefined>;
     compare: Array<[string, string]>;
     registryRefs: Array<string | undefined>;
+    userLookups: string[];
 }
 
 function makeGithub(options: {
@@ -141,7 +142,7 @@ function makeGithub(options: {
         files[`agreements/${REPOSITORY_ID}/1/CLA.md`] = archived;
     }
 
-    const calls: Calls = { claRefs: [], compare: [], registryRefs: [] };
+    const calls: Calls = { claRefs: [], compare: [], registryRefs: [], userLookups: [] };
     let registryReads = 0;
     const cla = options.cla === undefined ? CLA : options.cla;
     const github = {
@@ -182,6 +183,8 @@ function makeGithub(options: {
             }));
         },
         async getUserId(login: string) {
+            calls.userLookups.push(login);
+
             if (options.loginResolvesTo !== undefined) {
                 return options.loginResolvesTo;
             }
@@ -466,32 +469,30 @@ test("a missing or different archived CLA snapshot fails the range", async () =>
 
 test("contributors are identified by the account ID of the commit, not by a later login lookup", async () => {
     // the login now resolves to account 999, which has an acceptance of its own; the commit was made by 10
-    const result = await evaluateRange(
-        client({
-            commits: [commit()],
-            loginResolvesTo: 999,
-            registry: { [`acceptances/999/${REPOSITORY_ID}/1.json`]: acceptance(999) },
-        }),
-        INPUT,
-    );
+    const { github, calls } = makeGithub({
+        commits: [commit()],
+        loginResolvesTo: 999,
+        registry: { [`acceptances/999/${REPOSITORY_ID}/1.json`]: acceptance(999) },
+    });
+    const result = await evaluateRange(github, INPUT);
 
     assert.equal(result.ok, false);
     assert.match(result.problems[0], /@author has not accepted/);
     assert.deepEqual(result.accepted, []);
+    assert.deepEqual(calls.userLookups, []);
 });
 
 test("a range author with a login but no account ID is unresolved, never looked up by login", async () => {
-    const result = await evaluateRange(
-        client({
-            commits: [commit({ authors: [{ name: "Author", email: "author@example.com", login: "author", id: null }] })],
-            loginResolvesTo: 999,
-            registry: { [`acceptances/999/${REPOSITORY_ID}/1.json`]: acceptance(999) },
-        }),
-        INPUT,
-    );
+    const { github, calls } = makeGithub({
+        commits: [commit({ authors: [{ name: "Author", email: "author@example.com", login: "author", id: null }] })],
+        loginResolvesTo: 999,
+        registry: { [`acceptances/999/${REPOSITORY_ID}/1.json`]: acceptance(999) },
+    });
+    const result = await evaluateRange(github, INPUT);
 
     assert.equal(result.ok, false);
     assert.match(result.problems[0], /not linked to a GitHub account/);
+    assert.deepEqual(calls.userLookups, []);
 });
 
 test("without a captured account ID a failed lookup raises, while an unknown account stays unresolved", async () => {

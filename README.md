@@ -164,6 +164,8 @@ An unresolved author cannot be repaired by a trailer, and `/cla-claim` only work
 
 Two limits are deliberate and fail closed: the gate needs the archived `CLA.md` of the version in effect at `head` even when every contributor has a trailer, so a registry that never archived that version needs a maintainer to archive it; and a single commit with more than 100 authors is rejected.
 
+The reusable workflows run the action at the same major tag (`@v1`), so `v1` is the unit of release: a workflow revision does not pin the verifier by itself. A caller that needs the gate fixed to exact code can call the action directly at a commit SHA instead of the reusable workflow.
+
 `verify` only reads: it does not change the registry layout or write acceptance records, and the trailer is not copied into the registry. Call it from a release workflow, where `previous` is a job that exports the previous release tag as its `tag` output:
 
 ```yaml
