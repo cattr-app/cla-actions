@@ -38,14 +38,42 @@ export async function readJson<T>(
     github: GitHubClient,
     repository: string,
     path: string,
+    ref?: string,
 ): Promise<T | null> {
-    const content = await github.getFile(repository, path);
+    const content = await github.getFile(repository, path, ref);
 
     if (content === null) {
         return null;
     }
 
     return JSON.parse(content) as T;
+}
+
+export type StoredRecord =
+    | { found: false }
+    | { found: true; value: unknown };
+
+/**
+ * Reads a registry file and tells an absent file apart from a present one. A present file keeps whatever
+ * JSON it holds, including `null`, `false` or `0`, so a malformed record can never pass for a missing one.
+ */
+export async function readRecord(
+    github: GitHubClient,
+    repository: string,
+    path: string,
+    ref?: string,
+): Promise<StoredRecord> {
+    const content = await github.getFile(repository, path, ref);
+
+    if (content === null) {
+        return { found: false };
+    }
+
+    return { found: true, value: JSON.parse(content) };
+}
+
+export function isRecordObject(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export function validateAgreement(

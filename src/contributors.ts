@@ -1,5 +1,5 @@
 import { identityKey } from "./cla";
-import { GitHubClient } from "./github";
+import { GitHubClient, GitHubHttpError } from "./github";
 import {
     ClaimRecord,
     ContributorSet,
@@ -10,11 +10,17 @@ import {
 } from "./types";
 import { claimDir, readJson, validateClaim } from "./registry";
 
-interface Actor {
+export interface Actor {
     commit: string;
     name: string;
     email: string;
     login: string | null;
+    /**
+     * The numeric account ID GitHub reported together with the commit, when the caller has it. It is the
+     * identity that was observed, so it is used as is and the login is never looked up again: a login can
+     * change hands between two responses.
+     */
+    userId?: number | null;
     isCoauthor: boolean;
 }
 
@@ -255,12 +261,27 @@ export async function collectPrContributors(
         throw new Error(`No contributors could be discovered for PR #${prNumber}`);
     }
 
+    return classifyActors(github, actors, exemptLogins, exemptCoauthorEmails);
+}
+
+/**
+ * Turns discovered commit actors into resolved, unresolved and exempt contributors. Shared by every
+ * operation so that all of them apply the same identity model.
+ */
+export async function classifyActors(
+    github: GitHubClient,
+    actors: Actor[],
+    exemptLogins: Set<string>,
+    exemptCoauthorEmails: Set<string>,
+    strict = false,
+): Promise<RawContributorSet> {
     const contributorMap = new Map<number, ResolvedContributor>();
     const unresolvedMap = new Map<string, UnresolvedIdentity>();
     const exemptMap = new Map<string, ExemptContributor>();
 
     const resolvedLogins = [...new Set(
         actors
+            .filter(actor => actor.userId == null)
             .filter(actor => !(
                 actor.isCoauthor &&
                 exemptCoauthorEmails.has(actor.email.trim().toLowerCase())
@@ -278,9 +299,13 @@ export async function collectPrContributors(
 
         try {
             userIds.set(login, await github.getUserId(login));
-        } catch {
-            // Treat a login that cannot be resolved to a numeric GitHub ID as
-            // unresolved instead of silently excluding it.
+        } catch (error) {
+            // A login that GitHub does not know any more is unresolved, never silently excluded. In strict mode
+            // any other failure (an outage, a rate limit) is raised, because it says nothing about the account
+            // and must not be recoverable through a claim.
+            if (strict && !(error instanceof GitHubHttpError && error.status === 404)) {
+                throw error;
+            }
         }
     }
 
@@ -303,8 +328,9 @@ export async function collectPrContributors(
             continue;
         }
 
-        if (actor.login && userIds.has(actor.login)) {
-            const id = userIds.get(actor.login)!;
+        const id = actor.login ? (actor.userId ?? userIds.get(actor.login)) : undefined;
+
+        if (actor.login && id !== undefined) {
 
             mergeContributor(contributorMap, {
                 githubUserId: id,
@@ -338,6 +364,7 @@ export async function applyClaims(
     registryRepository: string,
     repositoryId: number,
     raw: RawContributorSet,
+    registryRef?: string,
 ): Promise<ContributorSet> {
     const contributorMap = new Map<number, ResolvedContributor>();
 
@@ -350,7 +377,7 @@ export async function applyClaims(
 
     for (const actor of raw.unresolved) {
         const directory = claimDir(repositoryId, actor.commit, actor.identityKey);
-        const entries = await github.getDirectory(registryRepository, directory);
+        const entries = await github.getDirectory(registryRepository, directory, registryRef);
 
         if (entries === null) {
             unresolved.push(actor);
@@ -379,6 +406,7 @@ export async function applyClaims(
             github,
             registryRepository,
             files[0].path,
+            registryRef,
         );
 
         if (
