@@ -1731,7 +1731,9 @@ async function fetchRangeCommits(github, repository2, base, head) {
         commit: object.oid,
         name: String(node?.name ?? ""),
         email: String(node?.email ?? ""),
-        login: node?.user?.login ? String(node.user.login) : null,
+        // A login without the account ID that GitHub observed cannot be tied to one account, so the
+        // author stays unresolved instead of being looked up by a login that may have changed hands.
+        login: node?.user?.login && node.user.databaseId != null ? String(node.user.login) : null,
         userId: node?.user?.databaseId ?? null,
         isCoauthor: index > 0
       })),
